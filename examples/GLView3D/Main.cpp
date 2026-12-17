@@ -4,11 +4,11 @@
 //   - UIGLView (GL View) gives the program an OpenGL 3.3 picture inside a
 //     window. The program draws the globe, its stand and the floor with its
 //     own GL calls.
-//   - UIOverlayLayer puts the engine's controls over that picture: a settings
-//     panel, a button and a title, drawn into the same GL framebuffer after
-//     the 3D scene. The view hands every mouse and key event to the overlay
-//     layer first; what the UI does not take moves the camera. A game made
-//     with its own engine uses the overlay layer the same way
+//   - The view's Overlay(), a UIOverlayLayer, puts the engine's controls over
+//     that picture: a settings panel, a button and a title. The view gives
+//     them every mouse and key event first; what they do not take moves the
+//     camera. They are drawn again when they change, without the 3D scene.
+//     A game made with its own engine uses UIOverlayLayer itself
 //     (examples/UIOverlayLayer, Windows).
 //   - Ordinary window controls frame the view: a menu bar (File, View) and a
 //     status bar with what the camera and the picture are doing.
@@ -159,9 +159,19 @@ struct OrbitCamera {
     }
     void Turn(float dx, float dy) {
         yaw -= dx * 0.01f;
-        pitch = std::clamp(pitch + dy * 0.01f, -1.45f, 1.45f);
+        pitch += dy * 0.01f;
+        KeepAboveFloor();
     }
-    void Zoom(float factor) { distance = std::clamp(distance * factor, 1.6f, 30.0f); }
+    void Zoom(float factor) {
+        distance = std::clamp(distance * factor, 1.6f, 30.0f);
+        KeepAboveFloor();
+    }
+    // The eye stays a little above the floor (y = 0): from below, the stand
+    // would hide the globe.
+    void KeepAboveFloor() {
+        const float lowest = std::asin(std::clamp((0.15f - target.y) / distance, -1.0f, 1.0f));
+        pitch = std::clamp(pitch, std::min(std::max(lowest, -1.45f), 1.45f), 1.45f);
+    }
     // Moves the target in the screen's plane; dx, dy in pixels of a view
     // `height` pixels high, so the point under the pointer stays under it.
     void Move(float dx, float dy, float height) {
@@ -170,6 +180,7 @@ struct OrbitCamera {
         const Vec3 up = Cross(right, forward);
         const float perPixel = 2.0f * distance * std::tan(kFov / 2.0f) / std::max(height, 1.0f);
         target = target - right * (dx * perPixel) + up * (dy * perPixel);
+        KeepAboveFloor();
     }
     static constexpr float kFov = 40.0f * kPi / 180.0f;
 };
@@ -668,57 +679,46 @@ struct Scene3D {
 };
 
 // ---------------------------------------------------------------------------
-// The view: the 3D picture, the overlay layer's controls over it, and the
-// mouse and keys going to the UI first, then to the camera
+// The view: the 3D picture and the camera. The controls over it are the
+// view's Overlay(): the base class gives them the mouse and the keys first,
+// and what they leave comes here.
 // ---------------------------------------------------------------------------
 class GlobeView : public UIGLView {
 public:
     explicit GlobeView(std::shared_ptr<Scene3D> scene) : UIGLView(0.0f, 0.0f, 0.0f, 0.0f), m_scene(std::move(scene)) {
-        // The handlers run with the context current: the overlay layer
-        // starts, draws and stops in it too.
         SetInitHandler([this] { m_scene->Init(); });
-        SetDrawHandler([this](const GLFrame& frame) {
-            m_scene->Draw(frame);
-            DrawOverlay(frame);
-        });
-        SetReleaseHandler([this] {
-            m_overlay.Stop();
-            m_scene->Release();
-        });
+        SetDrawHandler([this](const GLFrame& frame) { m_scene->Draw(frame); });
+        SetReleaseHandler([this] { m_scene->Release(); });
     }
 
-    // The app builds the controls when the overlay layer starts (the first
-    // picture) and hands back the settings panel and the button over it.
-    std::function<void(GlobeView& view, UIOverlayLayer& overlay)> buildOverlay;
+    // The settings panel and the button over the picture, at its right edge.
     void SetSettingsPanel(std::shared_ptr<UIPanel> panel, std::shared_ptr<UIButton> button) {
         m_settings = std::move(panel);
         m_settingsButton = std::move(button);
+        if (m_settingsShown) Overlay().Root()->AddChild(m_settings);
+        PlaceControls();
     }
 
     void ShowSettings(bool show) {
-        if (show == m_settingsShown) return;
+        if (show == m_settingsShown || !m_settings) return;
         m_settingsShown = show;
-        if (m_settings && m_overlay.IsStarted()) {
-            if (show) m_overlay.Root()->AddChild(m_settings);
-            else m_overlay.Root()->RemoveChild(m_settings);
-            m_overlay.Invalidate();
-        }
+        if (show) Overlay().Root()->AddChild(m_settings);
+        else Overlay().Root()->RemoveChild(m_settings);
         if (m_settingsButton) m_settingsButton->SetText(show ? "Hide settings" : "Settings");
         if (onSettingsShown) onSettingsShown(show);
-        Redraw();
     }
     bool SettingsShown() const { return m_settingsShown; }
     std::function<void(bool shown)> onSettingsShown;
 
-    // --- Input: the UI first. Positions here are layout units of the view;
-    // the overlay layer takes device pixels of the picture. ---
+    void OnLayout() override {
+        UIGLView::OnLayout();   // the overlay takes the view's size
+        PlaceControls();
+    }
+
+    // --- Input: the controls over the picture first (the base class), then
+    // the camera. Positions are the view's layout units. ---
     bool OnMouseDown(float x, float y, MouseButton button) override {
-        SetFocus();   // keys come here (Esc, and typing into the UI)
-        if (m_overlay.IsStarted() && m_overlay.MouseDown(x * m_scale, y * m_scale, button)) {
-            m_uiPress = true;
-            UIChanged();
-            return true;
-        }
+        if (UIGLView::OnMouseDown(x, y, button)) return true;
         m_button = button;
         m_dragging = true;
         m_lastX = x;
@@ -726,36 +726,23 @@ public:
         return true;
     }
     bool OnMouseUp(float x, float y, MouseButton button) override {
-        if (m_uiPress) {
-            m_uiPress = false;
-            m_overlay.MouseUp(x * m_scale, y * m_scale, button);
-            UIChanged();
-            return true;
-        }
         m_dragging = false;
+        UIGLView::OnMouseUp(x, y, button);
         return true;
     }
     bool OnMouseMove(float x, float y) override {
-        if (m_dragging) {
-            const float dx = x - m_lastX, dy = y - m_lastY;
-            m_lastX = x;
-            m_lastY = y;
-            if (m_button == MouseButton::Left) m_scene->camera.Turn(dx, dy);
-            else m_scene->camera.Move(dx, dy, GetRect().height);
-            Redraw();
-            return true;
-        }
-        if (!m_overlay.IsStarted()) return false;
-        const bool taken = m_overlay.MouseMove(x * m_scale, y * m_scale);
-        SetMouseCursor(m_overlay.Cursor());   // an I-beam over an edit box, and so on
-        UIChanged();                          // hover shows on the controls
-        return taken || m_uiPress;
+        if (UIGLView::OnMouseMove(x, y)) return true;
+        if (!m_dragging) return false;
+        const float dx = x - m_lastX, dy = y - m_lastY;
+        m_lastX = x;
+        m_lastY = y;
+        if (m_button == MouseButton::Left) m_scene->camera.Turn(dx, dy);
+        else m_scene->camera.Move(dx, dy, GetRect().height);
+        Redraw();
+        return true;
     }
     bool OnMouseWheel(float delta, float x, float y, const KeyModifiers& modifiers) override {
-        if (m_overlay.IsStarted() && m_overlay.MouseWheel(delta, x * m_scale, y * m_scale, modifiers)) {
-            UIChanged();
-            return true;
-        }
+        if (UIGLView::OnMouseWheel(delta, x, y, modifiers)) return true;
         m_scene->camera.Zoom(std::pow(0.88f, delta));
         Redraw();
         return true;
@@ -765,72 +752,19 @@ public:
         Redraw();
         return true;
     }
-    void OnMouseLeave() override {
-        UIGLView::OnMouseLeave();
-        if (m_overlay.IsStarted()) m_overlay.MouseLeave();
-        UIChanged();
-    }
     bool OnKeyDown(KeyCode key, const KeyModifiers& modifiers) override {
-        // Keys are the UI's only while it wants them (an open dropdown, a
-        // focused edit box); otherwise the scene's.
-        if (m_overlay.IsStarted() && m_overlay.WantsKeyboard()) {
-            m_overlay.KeyDown(key, modifiers);
-            UIChanged();
-            return true;
-        }
+        // The UI's while it wants the keys (an open dropdown, a focused edit box).
+        if (UIGLView::OnKeyDown(key, modifiers)) return true;
         if (key == KeyCode::Escape) {
             ShowSettings(!m_settingsShown);
             return true;
         }
-        return UIGLView::OnKeyDown(key, modifiers);
-    }
-    bool OnChar(unsigned int codePoint) override {
-        if (!m_overlay.IsStarted() || !m_overlay.WantsTextInput()) return false;
-        m_overlay.Char(codePoint);
-        UIChanged();
-        return true;
-    }
-    bool OnImeComposition(const std::string& text) override {
-        if (!m_overlay.IsStarted() || !m_overlay.WantsTextInput()) return false;
-        m_overlay.Composition(text);
-        UIChanged();
-        return true;
-    }
-    void OnFocusChanged(bool focused) override {
-        if (!focused && m_overlay.IsStarted()) m_overlay.FocusLost();
-    }
-    void OnTimer(unsigned int timerId) override {
-        if (timerId != kUITimer) return UIGLView::OnTimer(timerId);
-        // A few frames after each change: the controls' hover and press
-        // animations, a dropdown opening.
-        Redraw();
-        if (--m_uiFrames <= 0) StopTimer(kUITimer);
+        return false;
     }
 
 private:
-    void DrawOverlay(const GLFrame& frame) {
-        m_scale = frame.scale;
-        if (!m_overlay.IsStarted()) {
-            UIOverlayLayerOptions options;
-            options.width = frame.width;
-            options.height = frame.height;
-            options.scale = frame.scale;
-            options.getProcAddress = [](const char* name) { return reinterpret_cast<void*>(GLSurface::GetProcAddress(name)); };
-            std::string error;
-            if (!m_overlay.Start(options, &error)) return;   // the 3D picture alone
-            if (buildOverlay) buildOverlay(*this, m_overlay);
-            if (m_settings && m_settingsShown) m_overlay.Root()->AddChild(m_settings);
-        } else if (frame.width != m_overlay.Width() || frame.height != m_overlay.Height()) {
-            m_overlay.SetSize(frame.width, frame.height);
-        }
-        if (m_overlay.Scale() != frame.scale) m_overlay.SetScale(frame.scale);
-        PlaceControls(static_cast<float>(frame.width) / frame.scale);
-        // Over the framebuffer the view drew into (bound now).
-        m_overlay.Render();
-    }
-
-    // The button and the panel at the right edge (layout units).
-    void PlaceControls(float width) {
+    void PlaceControls() {
+        const float width = GetRect().width;
         for (UIRenderView* control : { static_cast<UIRenderView*>(m_settingsButton.get()), static_cast<UIRenderView*>(m_settings.get()) }) {
             if (!control) continue;
             const UIRect r = control->GetRect();
@@ -842,24 +776,13 @@ private:
         }
     }
 
-    void UIChanged() {
-        Redraw();
-        m_uiFrames = 45;
-        StartTimer(16, kUITimer);
-    }
-
-    static constexpr unsigned int kUITimer = 1;
     std::shared_ptr<Scene3D> m_scene;
-    UIOverlayLayer m_overlay;
     std::shared_ptr<UIPanel> m_settings;
     std::shared_ptr<UIButton> m_settingsButton;
     bool m_settingsShown = true;
-    float m_scale = 1.0f;
-    bool m_uiPress = false;
     MouseButton m_button = MouseButton::Left;
     bool m_dragging = false;
     float m_lastX = 0.0f, m_lastY = 0.0f;
-    int m_uiFrames = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -888,7 +811,6 @@ public:
         if (LoadEarth(earth)) m_scene->SetMap(std::move(earth));
         m_view = std::make_shared<GlobeView>(m_scene);
         m_view->SetStyle(style);
-        m_view->buildOverlay = [this](GlobeView& view, UIOverlayLayer& overlay) { BuildOverlay(view, overlay); };
         m_view->onSettingsShown = [this](bool shown) { m_viewMenu->SetItemChecked("settings", shown); };
 
         // The window's own controls: a menu bar on top, a status bar below.
@@ -906,6 +828,7 @@ public:
 
         root->BuildRenderItems();
         SetRootView(root);
+        BuildOverlay(*m_view, m_view->Overlay());
         SetStatus(UIGLView::IsAvailable() ? "Drag the globe to turn it. Esc shows or hides the settings."
                                           : "OpenGL 3.3 is not available on this computer.");
         StartSpin();
@@ -973,8 +896,8 @@ private:
         SetStatus("Map: the earth (Natural Earth II)");
     }
 
-    // The last picture of the view (the overlay layer's controls in it too),
-    // as GLSurface read it back.
+    // The last picture of the view as GLSurface read it back: the 3D scene,
+    // without the controls over it.
     void SavePicture() {
         FileDialogOptions options;
         options.mode = FileDialogMode::Save;
@@ -1116,7 +1039,7 @@ private:
 
         auto note = std::make_shared<UIStatic>(0.0f, 0.0f, 0.0f, 0.0f);
         note->SetWordWrap(true);
-        note->SetText("UIOverlayLayer draws these controls into the GL view's picture. They get the mouse "
+        note->SetText("These controls are the GL view's Overlay(), drawn over its picture. They get the mouse "
                       "and the keys first; what they leave moves the camera.");
         panel->AddControl(note)->SetFlexGrow(1.0f);
         panel->OnLayout();
